@@ -11,146 +11,279 @@
 </head>
 <body>
     <h2>AGV Simulation Live</h2>
-    <canvas id="agvCanvas" width="600" height="600" style="border:1px solid #000000;"></canvas>
+
+    <!--rysowanie mapy i wózków-->
+    <canvas id="agvCanvas" width="1400" height="600" style="border:1px solid #000000;"></canvas>
     <div style = "margin-top: 15px;"></div>
 
+    <!--panel zlecen zadan transportoych-->
     <select id="agvSelect">
         <option value="AUTO">Automatyczny</option>
         <option value="AGV_1">AGV_1</option>
         <option value="AGV_2">AGV_2</option>
         <option value="AGV_3">AGV_3</option>
     </select>
-        
-    <select id ="startNode">
-        <option value = "StacjaA">Stacja A</option>
-        <option value = "StacjaB">Stacja B</option>
-    </select>
-    <select id = "targetNode">
-        <option value = "StacjaA">Stacja A</option>
-        <option value = "StacjaB">Stacja B</option>
-    </select>
+    <!--listy wezlow z api graph-->
+    <select id ="startNode"></select>
+    <select id = "targetNode"></select>
     <button onclick ="sendTask()">Zleć transport</button>
 
     
     <script>
+
+        //konfiguracja canvas
         const canvas = document.getElementById('agvCanvas');
         const ctx = canvas.getContext('2d');
-        
-        // Konfiguracja przestrzeni (Python operuje na wartościach 0-10, mnożymy je dla widoczności)
-        const SCALE = 40; 
+        //przeliczanik jednostek grafu w python na piksele 
+        const SCALE = 25; 
         const OFFSET_X = 100;
         const OFFSET_Y = 100;
-
+        //aktualne stany agv
         const agvs = {};
+        //dane z grafu pobierane z endpoint api graph w fastapi
+        let graphNodes = [];
+        let graphEdges = [];
+        const nodeById = {};
+        //uchwyt na aktywne polaczenia websocket tworzone w initGraphandSocket
+        let ws = null;
 
-
-        function drawMap() {
-            // 1. Czyszczenie ekranu przed każdą klatką animacji
-            ctx.clearRect(0, 0, canvas.width, canvas.height); 
-            
-            // 2. Rysowanie tras fabryki (Krawędzi z NetworkX)
-            ctx.beginPath();
-            ctx.moveTo(0 * SCALE + OFFSET_X, 0 * SCALE + OFFSET_Y);   // Start: Stacja A
-            ctx.lineTo(10 * SCALE + OFFSET_X, 0 * SCALE + OFFSET_Y);  // Do: Skrzyżowanie
-            ctx.lineTo(10 * SCALE + OFFSET_X, 10 * SCALE + OFFSET_Y); // Do: Stacja B
-            ctx.strokeStyle = "#cccccc";
-            ctx.lineWidth = 8;
-            ctx.stroke();
-
-            // 3. Rysowanie stacji (Węzłów)
-            const nodes = [
-                {name: "Stacja A", x: 0, y: 0},
-                {name: "Skrzyżowanie", x: 10, y: 0},
-                {name: "Stacja B", x: 10, y: 10}
-            ];
+        //lista wyboru wezlow na podstawie wezlow z grafu G
+        function populateNodeSelects(nodes){
+            const startSelect = document.getElementById("startNode");
+            const targetSelect = document.getElementById("targetNode");
+            startSelect.innerHTML = "";
+            targetSelect.innerHTML = "";
 
             nodes.forEach(node => {
+                const opt1 = document.createElement("option");
+                opt1.value = node.id;
+                opt1.textContent = node.id;
+                startSelect.appendChild(opt1);
+
+                const opt2 = document.createElement("option");
+                opt2.value = node.id;
+                opt2.textContent = node.id;
+                targetSelect.appendChild(opt2);
+            });
+        }
+        //rysowani egroty strzalki zeby wskazac kierunek drogi
+        function drawArrowHead(fromX, fromY, toX, toY){
+            const angle = Math.atan2(toY-fromY, toX - fromX);
+            const headLen = 14; //dlugosc gortu w pikselach
+            ctx.beginPath();
+            ctx.moveTo(toX,toY);
+            ctx.lineTo(
+                toX - headLen *Math.cos(angle - Math.PI/6),
+                toY - headLen *Math.sin(angle - Math.PI/6)
+            );
+            ctx.lineTo(
+                toX - headLen * Math.cos(angle + Math.PI / 6),
+                toY - headLen * Math.sin(angle + Math.PI / 6)
+            );
+            ctx.closePath();
+            ctx.fillStyle = "#2c3e50";
+            ctx.fill();
+        }
+
+        //droga dwukierunkowa jako dwie równoległe linie przesunięte o wektor normalny
+        function drawBidirectionalRoad(x1, y1, x2, y2) {
+            const p1x = x1 * SCALE + OFFSET_X;
+            const p1y = y1 * SCALE + OFFSET_Y;
+            const p2x = x2 * SCALE + OFFSET_X;
+            const p2y = y2 * SCALE + OFFSET_Y;
+
+            const dx = p2x - p1x;
+            const dy = p2y - p1y;
+            const len = Math.hypot(dx, dy);
+            if (len === 0) return;
+
+            //Wektor prostopadły (normalny) o długości 5 px
+            const offset = 5;
+            const nx = (-dy / len) * offset;
+            const ny = (dx / len) * offset;
+
+            const tipInset = 14;
+            const ux = dx / len;
+            const uy = dy / len;
+
+            ctx.strokeStyle = "#b5b5b5";
+            ctx.lineWidth = 2;
+
+            //Kierunek 1: (p1 + n) -> (p2 + n)
+            const a1x = p1x + nx, a1y = p1y + ny;
+            const a2x = p2x + nx, a2y = p2y + ny;
+            ctx.beginPath();
+            ctx.moveTo(a1x, a1y);
+            ctx.lineTo(a2x, a2y);
+            ctx.stroke();
+            drawArrowHead(a1x, a1y, a2x - ux * tipInset, a2y - uy * tipInset);
+
+            //Kierunek 2: (p2 - n) -> (p1 - n)
+            const b1x = p2x - nx, b1y = p2y - ny;
+            const b2x = p1x - nx, b2y = p1y - ny;
+            ctx.beginPath();
+            ctx.moveTo(b1x, b1y);
+            ctx.lineTo(b2x, b2y);
+            ctx.stroke();
+            drawArrowHead(b1x, b1y, b2x + ux * tipInset, b2y + uy * tipInset);
+        }
+
+        //rysowanie mapy na podstawie danych z python
+        function drawMap() {
+            //czyszczenie ekranu przed każdą klatką animacji
+            ctx.clearRect(0, 0, canvas.width, canvas.height); 
+            
+            // Krawędzie z grafu G
+            graphEdges.forEach(edge => {
+                const a = nodeById[edge.from];
+                const b = nodeById[edge.to];
+                if (!a || !b) return;
+                drawBidirectionalRoad(a.x, a.y, b.x, b.y);
+            });
+
+            // Węzły z grafu G
+            graphNodes.forEach(node => {
                 const px = node.x * SCALE + OFFSET_X;
                 const py = node.y * SCALE + OFFSET_Y;
-                
-                // Rysowanie kropki stacji
+
                 ctx.beginPath();
                 ctx.arc(px, py, 12, 0, 2 * Math.PI);
                 ctx.fillStyle = "#2c3e50";
                 ctx.fill();
-                
-                // Podpisy stacji
+
                 ctx.fillStyle = "black";
                 ctx.font = "bold 14px Arial";
-                ctx.fillText(node.name, px + 20, py + 5);
+                ctx.fillText(node.id, px + 20, py + 5);
             });
         }
 
-        function drawAGV(agvID, x, y, status) {
-            const px = x * SCALE + OFFSET_X;
-            const py = y * SCALE + OFFSET_Y;
-            
-            // Rysowanie pomarańczowego wózka (wyśrodkowanego na ścieżce)
-            ctx.fillStyle = (status === "busy") ? "#e67e22" : "#2c3e50";
-            ctx.fillRect(px - 15, py - 15, 30, 30);
-            
-            // Podpis ID wózka
-            ctx.fillStyle = "white";
-            ctx.font = "10px Arial";
-            ctx.fillText("AGV", px - 10, py + 4);
+        function drawAGVs() {
+            const laneOffset = 5; // identyczny jak w drawBidirectionalRoad
+
+            Object.values(agvs).forEach(agv => {
+                let drawX = agv.x * SCALE + OFFSET_X;
+                let drawY = agv.y * SCALE + OFFSET_Y;
+                let angle = null;
+
+                if (agv.nextNode && nodesById[agv.currentNode] && nodesById[agv.nextNode]) {
+                    const from = nodesById[agv.currentNode];
+                    const to = nodesById[agv.nextNode];
+                    const dx = (to.x - from.x) * SCALE;
+                    const dy = (to.y - from.y) * SCALE;
+                    const len = Math.hypot(dx, dy);
+
+                    if (len > 0) {
+                        const ux = dx / len;
+                        const uy = dy / len;
+                        // Przesunięcie na właściwy pas ruchu (identyczne jak dla linii z grotem)
+                        drawX += -uy * laneOffset;
+                        drawY += ux * laneOffset;
+                        angle = Math.atan2(dy, dx);
+                    }
+                }
+
+                //kolor zależny od statusu (zielony - ladowanie, niebieski - idle, pomaranczowy = busy)
+                if (agv.status === "idle") color = "#1565c0"; // idle - zielony
+                if (agv.status === "busy") color = "#ef6c00";     // busy - niebieski
+                if (agv.status === "charging") color = "#2e7d32"; // charging - pomarańczowy
+
+                // Korpus wózka
+                ctx.beginPath();
+                ctx.arc(drawX, drawY, 9, 0, Math.PI * 2);
+                ctx.fillStyle = color;
+                ctx.fill();
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = "#ffffff";
+                ctx.stroke();
+
+                // Mały dziób wskazujący kierunek jazdy
+                if (angle !== null) {
+                    const tipX = drawX + Math.cos(angle) * 12;
+                    const tipY = drawY + Math.sin(angle) * 12;
+                    ctx.beginPath();
+                    ctx.moveTo(tipX, tipY);
+                    ctx.lineTo(
+                        drawX + Math.cos(angle + 2.4) * 7,
+                        drawY + Math.sin(angle + 2.4) * 7
+                    );
+                    ctx.lineTo(
+                        drawX + Math.cos(angle - 2.4) * 7,
+                        drawY + Math.sin(angle - 2.4) * 7
+                    );
+                    ctx.closePath();
+                    ctx.fillStyle = "#111111";
+                    ctx.fill();
+                }
+
+                // Etykieta AGV + bateria
+                ctx.fillStyle = "#111111";
+                ctx.font = "bold 11px sans-serif";
+                ctx.textAlign = "center";
+                const batText = agv.battery !== undefined ? ` (${agv.battery}%)` : "";
+                ctx.fillText(`${agv.id}${batText}`, drawX, drawY - 14);
+            });
         }
 
         function renderAll(){
             drawMap()
-            for (const agvID in agvs) {
-                const agv = agvs[agvID];
-                drawAGV(agvID, agv.x, agv.y, agv.status);
-            }
+            drawAGVs()
         }
 
-        drawMap();
+        async function initGraphAndSocket() {
+            //pobieranie struktury grafu z backendu
+            const res = await fetch("/api/graph");
+            const data = await res.json();
 
-        // Podłączenie do serwera FastAPI
-        const ws = new WebSocket('ws://127.0.0.1:8000/ws');
-    
-        ws.onmessage = function(event) {
-            const data = JSON.parse(event.data);
-            
-            // Jeśli pakiet od serwera zawiera współrzędne wózka, przerysuj klatkę
-            if (data.Coordinates) {
-                agvs[data.AGV] = {
-                    x: data.Coordinates[0],
-                    y: data.Coordinates[1],
-                    status: data.Status || "idle"
-                };
-                renderAll();
+            graphNodes = data.nodes || [];
+            graphEdges = data.edges || [];
+            graphNodes.forEach(n => { nodeById[n.id] = n; });
 
-                agvs[data.AGV]={
-                    x: data.Coordinates[0],
-                    y: data.Coordinates[1],
-                    status: data.Status
-                }
-                drawMap();
-                for (const agvID in agvs){
-                    const agv = agvs[agvID];
-                    drawAGV(agvID, agv.x, agv.y, agv.status);
+            populateNodeSelects(graphNodes);
+            renderAll();
+            //polaczenie z websocket i podpiecie odbioru danych
+            ws = new WebSocket('ws://127.0.0.1:8000/ws');
+            ws.onmessage = function(event) {
+                const data = JSON.parse(event.data);
+                if (data.Coordinates) {
+                    agvs[data.AGV] = {
+                        id: data.AGV,
+                        currentNode: data.CurrentNode,
+                        nextNode: data.NextNode ?? null,
+                        x: data.Coordinates[0],
+                        y: data.Coordinates[1],
+                        status: data.Status || "idle",
+                        battery: data.Battery ?? 100
+                    };
+                    renderAll();
                 }
             }
-        };
+        };           
+        //wysylanie nowych zadan transportowych do serwera przez websocket 
         function sendTask(){
-        //pobranie wybranych wartosci z obu list <select> po ich ID
-        const start = document.getElementById("startNode").value;
-        const target = document.getElementById("targetNode").value;
-        const selectedAGV = document.getElementById("agvSelect").value
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                alert("Brak aktywnego połączenia WebSocket z serwerem.");
+                return;
+            }
+            //pobranie wybranych wartosci z obu list <select> po ich ID
+            const start = document.getElementById("startNode").value;
+            const target = document.getElementById("targetNode").value;
+            const selectedAGV = document.getElementById("agvSelect").value
 
-        //zabezpieczenie przed wyslaniem zadania z tego samego punktu start i target
-        if(start === target){
-            alert("Wybierz różne stacje startową i doelową");
-            return
+            //zabezpieczenie przed wyslaniem zadania z tego samego punktu start i target
+            if(start === target){
+                alert("Wybierz różne stacje startową i doelową");
+                return
+            }
+
+            //wyslanie pakietu JSON przez otwarte polaczenie WebSocket 
+            ws.send(JSON.stringify({
+            action: "add_task",
+            agv: selectedAGV,
+            startNode: start,
+            targetNode: target
+            }));
         }
-        //wyslanie pakietu JSON przez otwarte polaczenie WebSocket 
-        ws.send(JSON.stringify({
-        action: "add_task",
-        agv: selectedAGV,
-        startNode: start,
-        targetNode: target
-        }));
-        }
+        initGraphAndSocket();
     </script>
 </body>
 </html>
